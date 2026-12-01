@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/project-ai-services/ai-services/internal/pkg/catalog"
@@ -27,6 +28,8 @@ import (
 )
 
 const (
+	// defaultQueryTimeout bounds the remote execution time for datasource data queries.
+	defaultQueryTimeout = 10 * time.Second
 	// ErrMsgDatasourceNameExists is returned when a connector with the given name already exists.
 	ErrMsgDatasourceNameExists = "Datasource with name %q already exists"
 )
@@ -50,6 +53,8 @@ type DatasourceService struct {
 	encryptionKey   string
 	// testers maps providerID → ConnectionTester. Populated by NewDatasourceService.
 	testers map[string]ConnectionTester
+	// dataProviders maps providerID → DatasourceDataProvider. Populated by NewDatasourceService.
+	dataProviders map[string]DatasourceDataProvider
 }
 
 // DefaultTesters returns the ConnectionTester for every known datasource provider, keyed by
@@ -60,6 +65,14 @@ func DefaultTesters() map[string]ConnectionTester {
 		catalogconstants.DatasourceProviderObjectStorage: NewObjectStorageTester(),
 		catalogconstants.DatasourceProviderFileSystem:    NewFileSystemTester(),
 		catalogconstants.DatasourceProviderDb2ForI:       NewDb2ForITester(),
+	}
+}
+
+// DefaultDataProviders returns the DatasourceDataProvider for every known datasource provider
+// supporting data queries, keyed by provider ID.
+func DefaultDataProviders() map[string]DatasourceDataProvider {
+	return map[string]DatasourceDataProvider{
+		catalogconstants.DatasourceProviderDb2ForI: NewDb2ForIDataProvider(),
 	}
 }
 
@@ -85,6 +98,7 @@ func NewDatasourceService(
 		workerRegistry:  workerRegistry,
 		encryptionKey:   encryptionKey,
 		testers:         DefaultTesters(),
+		dataProviders:   DefaultDataProviders(),
 	}
 }
 
@@ -491,13 +505,13 @@ func (s *DatasourceService) buildConnectedApplications(ctx context.Context, conn
 		}
 
 		item := apimodels.ConnectedApplicationItem{
-			ID:         row.ApplicationID.String(),
-			Name:       row.ApplicationName,
-			CatalogID:  row.ApplicationCatalogID,
-			Type:       typeName,
-			SyncStatus: syncDetails.SyncStatus,
-			LastSyncAt: syncDetails.LastSyncAt,
-			ErrMsg:     syncDetails.ErrMsg,
+			ID:             row.ApplicationID.String(),
+			Name:           row.ApplicationName,
+			CatalogID:      row.ApplicationCatalogID,
+			Type:           typeName,
+			SyncStatus:     syncDetails.SyncStatus,
+			ServiceDetails: syncDetails.Details,
+			ErrMsg:         syncDetails.ErrMsg,
 		}
 		applications = append(applications, item)
 	}
@@ -514,7 +528,11 @@ func (s *DatasourceService) buildConnectedApplications(ctx context.Context, conn
 //
 // Pass catalogtypes.EnforceAllowConnect for the HTTP connect endpoint or
 // catalogtypes.SkipAllowConnect for the application-creation deploy path.
-func (s *DatasourceService) ConnectDatasourcesToApplication(ctx context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, policy catalogtypes.ConnectPolicy) (*apimodels.ConnectDatasourcesResponse, error) {
+//
+// serviceParams holds the deploy-time params keyed by service catalog ID. They are forwarded
+// downstream as service_settings only for services with datasource.include_service_settings set.
+// It may be nil (e.g. post-creation connect, where params are not available).
+func (s *DatasourceService) ConnectDatasourcesToApplication(ctx context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, policy catalogtypes.ConnectPolicy, serviceParams map[string]map[string]any) (*apimodels.ConnectDatasourcesResponse, error) {
 	// Verify application exists and ownership.
 	app, err := appservice.LoadAppWithOwnership(ctx, s.appRepo, applicationID, userID)
 	if err != nil {
@@ -541,7 +559,7 @@ func (s *DatasourceService) ConnectDatasourcesToApplication(ctx context.Context,
 	var connErrors []apimodels.DatasourceConnectionError
 
 	for _, datasourceID := range datasourceIDs {
-		_, connectErr := s.connectOneDatasource(ctx, datasourceID, linkedServices)
+		_, connectErr := s.connectOneDatasource(ctx, datasourceID, linkedServices, serviceParams)
 		if connectErr != nil {
 			connErrors = append(connErrors, apimodels.DatasourceConnectionError{
 				DatasourceID: datasourceID.String(),
@@ -559,7 +577,7 @@ func (s *DatasourceService) ConnectDatasourcesToApplication(ctx context.Context,
 
 // connectOneDatasource loads, decrypts, and propagates a single datasource connector
 // to all eligible services. Returns the last connected service ID on success.
-func (s *DatasourceService) connectOneDatasource(ctx context.Context, datasourceID uuid.UUID, linkedServices []dbrepo.LinkedServiceRow) (uuid.UUID, error) {
+func (s *DatasourceService) connectOneDatasource(ctx context.Context, datasourceID uuid.UUID, linkedServices []dbrepo.LinkedServiceRow, serviceParams map[string]map[string]any) (uuid.UUID, error) {
 	connector, err := s.loadConnector(ctx, datasourceID)
 	if err != nil {
 		return uuid.Nil, err
@@ -596,7 +614,7 @@ func (s *DatasourceService) connectOneDatasource(ctx context.Context, datasource
 	var connectedServiceID uuid.UUID
 
 	for _, svc := range linkedServices {
-		if err := s.sendToService(ctx, proxy, svc, connector, connectionDetails, datasourceID); err != nil {
+		if err := s.sendToService(ctx, proxy, svc, connector, connectionDetails, datasourceID, serviceParams[svc.ServiceCatalogID]); err != nil {
 			return uuid.Nil, err
 		}
 
@@ -758,6 +776,7 @@ func (s *DatasourceService) sendToService(
 	connector *dbmodels.Connector,
 	connectionDetails map[string]any,
 	datasourceID uuid.UUID,
+	serviceParams map[string]any,
 ) error {
 	if svc.URL == "" {
 		return fmt.Errorf("service %s (%s) accepts datasource but has no API endpoint — skipping", svc.ServiceID, svc.ServiceCatalogID)
@@ -781,6 +800,7 @@ func (s *DatasourceService) sendToService(
 		Type:              connector.Provider,
 		AllowedExtensions: allowedExtensions,
 		ConnectionDetails: connectionDetails,
+		ServiceSettings:   s.serviceSettingsFor(svc.ServiceCatalogID, serviceParams),
 	}
 
 	if err := catalogclient.NewServiceClient(proxy, svc.URL).Connect(ctx, connectReq); err != nil {
@@ -802,6 +822,21 @@ func (s *DatasourceService) sendToService(
 	}
 
 	return nil
+}
+
+// serviceSettingsFor returns the service params to forward as service_settings, or nil when the
+// catalog service does not set datasource.include_service_settings or has no params.
+func (s *DatasourceService) serviceSettingsFor(serviceCatalogID string, serviceParams map[string]any) map[string]any {
+	if len(serviceParams) == 0 {
+		return nil
+	}
+
+	catalogSvc, err := s.catalogProvider.LoadService(serviceCatalogID)
+	if err != nil || catalogSvc.Datasource == nil || !catalogSvc.Datasource.IncludeServiceSettings {
+		return nil
+	}
+
+	return serviceParams
 }
 
 // UpdateDatasource updates only the updatable credential fields for a datasource.
@@ -1283,9 +1318,8 @@ func (s *DatasourceService) fetchServiceSyncDetails(ctx context.Context, proxy h
 
 	return apimodels.ServiceSyncDetails{
 		SyncStatus: state.SyncStatus,
-		TotalFiles: state.TotalFiles,
-		LastSyncAt: state.LastSyncAt,
 		Message:    state.Message,
+		Details:    state.ServiceDetails,
 	}
 }
 
@@ -1499,11 +1533,10 @@ func (s *DatasourceService) buildDatasourcePage(ctx context.Context, baseURL str
 // service connector entry and the pre-fetched DB connector map — no additional DB or HTTP calls.
 func (s *DatasourceService) buildApplicationDatasourceItem(connectorID uuid.UUID, serviceConn apimodels.ConnectorItem, baseURL string, dbConnectors map[uuid.UUID]dbmodels.Connector) *apimodels.ApplicationDatasourceItem {
 	item := &apimodels.ApplicationDatasourceItem{
-		ID:       connectorID.String(),
-		Status:   serviceConn.SyncStatus,
-		LastSync: serviceConn.LastSyncAt,
-		Files:    serviceConn.TotalFiles,
-		Message:  serviceConn.Message,
+		ID:             connectorID.String(),
+		Status:         serviceConn.SyncStatus,
+		ServiceDetails: serviceConn.ServiceDetails,
+		Message:        serviceConn.Message,
 	}
 
 	if baseURL == "" {
@@ -1527,6 +1560,54 @@ func (s *DatasourceService) buildApplicationDatasourceItem(connectorID uuid.UUID
 	}
 
 	return item
+}
+
+// GetDatasourceData executes generic data queries for supported datasource providers.
+func (s *DatasourceService) GetDatasourceData(
+	ctx context.Context,
+	datasourceID uuid.UUID,
+	queryParams map[string]string,
+) (*apimodels.DatasourceDataResponse, error) {
+	conn, err := s.connectorRepo.GetByID(ctx, datasourceID, true)
+	if err != nil || conn == nil {
+		return nil, &ValidationError{
+			Code:    http.StatusNotFound,
+			Message: fmt.Sprintf("Datasource %q not found", datasourceID),
+		}
+	}
+
+	dataProvider, ok := s.dataProviders[conn.Provider]
+	if !ok || dataProvider == nil {
+		return nil, &ValidationError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("Datasource provider %q does not support the data query API", conn.Provider),
+		}
+	}
+
+	if err := dataProvider.ValidateDataRequest(ctx, queryParams); err != nil {
+		return nil, err
+	}
+
+	decryptedParams, err := s.decryptedConnectionDetails(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt connection metadata: %w", err)
+	}
+
+	ctxTimeout, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
+	defer cancel()
+
+	result, err := dataProvider.FetchData(ctxTimeout, decryptedParams, queryParams)
+	if err != nil {
+		return nil, err
+	}
+
+	return &apimodels.DatasourceDataResponse{
+		DatasourceID: conn.ID,
+		Provider:     conn.Provider,
+		Type:         queryParams["type"],
+		Metadata:     result.Metadata,
+		Data:         result.Data,
+	}, nil
 }
 
 // Made with Bob

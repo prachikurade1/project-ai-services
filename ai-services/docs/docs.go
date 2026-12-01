@@ -2397,6 +2397,89 @@ const docTemplate = `{
                 }
             }
         },
+        "/datasources/{id}/data": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Queries a datasource connector dynamically for live data or schema metadata (e.g. tables, columns) without exposing credentials. Supported types depend on the provider.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Datasources"
+                ],
+                "summary": "Fetch datasource details or schema metadata",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Datasource UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Data/metadata type discriminator (e.g. tables, columns)",
+                        "name": "type",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Target table name (required when type=columns)",
+                        "name": "table",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Datasource data",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_project-ai-services_ai-services_internal_pkg_catalog_apiserver_models.DatasourceDataResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request parameters or unsupported provider",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Datasource or table not found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "Failed to connect to target datasource",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    },
+                    "504": {
+                        "description": "Datasource query timed out",
+                        "schema": {
+                            "$ref": "#/definitions/internal_pkg_catalog_apiserver_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/models": {
             "get": {
                 "security": [
@@ -3570,16 +3653,8 @@ const docTemplate = `{
                     "description": "ErrMsg is populated when sync state could not be fetched (e.g. service unreachable or\nno endpoint registered). Empty on success.",
                     "type": "string"
                 },
-                "files": {
-                    "description": "Files is the total number of files tracked by the connector (total_files from the service).",
-                    "type": "integer"
-                },
                 "id": {
                     "description": "ID is the UUID of the datasource connector.",
-                    "type": "string"
-                },
-                "last_sync": {
-                    "description": "LastSync is the ISO-8601 timestamp of the last completed sync, or null when unavailable.",
                     "type": "string"
                 },
                 "message": {
@@ -3597,6 +3672,11 @@ const docTemplate = `{
                             "$ref": "#/definitions/github_com_project-ai-services_ai-services_internal_pkg_catalog_apiserver_models.DatasourceProviderInfo"
                         }
                     ]
+                },
+                "service_details": {
+                    "description": "ServiceDetails holds the service-specific fields returned by the service pod, forwarded\nas-is (e.g. last_sync_at and total_files for Digitize; last_trained_at and table for\nForecast).",
+                    "type": "object",
+                    "additionalProperties": {}
                 },
                 "status": {
                     "description": "Status is the connector's sync_status sourced live from the service pod.\nSet to \"unknown\" when the service pod is unreachable.",
@@ -3689,13 +3769,14 @@ const docTemplate = `{
                     "description": "ID is the UUID of the application that owns this service.",
                     "type": "string"
                 },
-                "last_sync_at": {
-                    "description": "LastSyncAt is the ISO-8601 timestamp of the last completed sync, or null when unavailable.",
-                    "type": "string"
-                },
                 "name": {
                     "description": "Name is the human-readable display name of the owning application.",
                     "type": "string"
+                },
+                "service_details": {
+                    "description": "ServiceDetails holds the service-specific fields returned by the downstream service pod,\nforwarded as-is (e.g. last_sync_at for Digitize; last_trained_at for Forecast).",
+                    "type": "object",
+                    "additionalProperties": {}
                 },
                 "sync_status": {
                     "description": "SyncStatus is the current sync state sourced from the downstream service pod.\nSet to \"unknown\" when the pod is unreachable.",
@@ -3876,6 +3957,25 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "error": {
+                    "type": "string"
+                }
+            }
+        },
+        "github_com_project-ai-services_ai-services_internal_pkg_catalog_apiserver_models.DatasourceDataResponse": {
+            "type": "object",
+            "properties": {
+                "data": {},
+                "datasource_id": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "provider": {
+                    "type": "string"
+                },
+                "type": {
                     "type": "string"
                 }
             }
@@ -4338,12 +4438,13 @@ const docTemplate = `{
         "github_com_project-ai-services_ai-services_internal_pkg_catalog_apiserver_models.ServiceSyncDetails": {
             "type": "object",
             "properties": {
+                "details": {
+                    "description": "Details holds the service-specific fields returned by the service, forwarded as-is\n(e.g. last_sync_at and total_files for Digitize; last_trained_at and table for Forecast).",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
                 "err_msg": {
                     "description": "ErrMsg is populated when the connected service was unreachable or returned an error.\nOmitted from the JSON response when empty (i.e. when the service was reachable).",
-                    "type": "string"
-                },
-                "last_sync_at": {
-                    "description": "LastSyncAt is the ISO-8601 timestamp of the last completed sync, or null when unavailable.",
                     "type": "string"
                 },
                 "message": {
@@ -4353,10 +4454,6 @@ const docTemplate = `{
                 "sync_status": {
                     "description": "SyncStatus is the current sync state from the service. Set to \"unknown\" when unreachable.",
                     "type": "string"
-                },
-                "total_files": {
-                    "description": "TotalFiles is the total number of files known to the connector, or null when unavailable.",
-                    "type": "integer"
                 }
             }
         },
@@ -4853,6 +4950,10 @@ const docTemplate = `{
                 },
                 "allow_disconnect": {
                     "description": "AllowDisconnect controls whether datasources may be disconnected after application creation via the disconnect API.\nDefaults to false when required is true, and true otherwise.",
+                    "type": "boolean"
+                },
+                "include_service_settings": {
+                    "description": "IncludeServiceSettings, when true, makes the catalog send the service's deploy-time params\nas \"service_settings\" in the downstream POST /v1/connectors request. Defaults to false.",
                     "type": "boolean"
                 },
                 "max_connections": {

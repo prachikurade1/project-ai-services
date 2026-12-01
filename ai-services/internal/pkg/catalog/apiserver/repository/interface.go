@@ -41,7 +41,8 @@ type DatasourceServiceInterface interface {
 	// ConnectDatasourcesToApplication links one or more datasource connectors to each eligible service in a
 	// running application. policy controls whether the allow_connect catalog flag is enforced:
 	// pass types.EnforceAllowConnect for the HTTP endpoint, types.SkipAllowConnect for the deploy path.
-	ConnectDatasourcesToApplication(ctx context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, policy types.ConnectPolicy) (*apimodels.ConnectDatasourcesResponse, error)
+	// serviceParams holds the deploy-time params keyed by service catalog ID; it may be nil (e.g. post-creation connect).
+	ConnectDatasourcesToApplication(ctx context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, policy types.ConnectPolicy, serviceParams map[string]map[string]any) (*apimodels.ConnectDatasourcesResponse, error)
 	// DisconnectDatasourcesFromApplication removes a single datasource connector from each
 	// eligible service in a running application and removes the service_dependency record.
 	DisconnectDatasourcesFromApplication(ctx context.Context, applicationID uuid.UUID, userID string, datasourceID uuid.UUID) error
@@ -80,6 +81,12 @@ type DatasourceServiceInterface interface {
 	// Returns a *ValidationError with code 404 when no service_dependencies row links
 	// datasourceID to any service of applicationID.
 	GetApplicationDatasource(ctx context.Context, applicationID, datasourceID uuid.UUID) (*apimodels.GetApplicationDatasourceResponse, error)
+
+	// GetDatasourceData executes generic data queries for supported datasource providers.
+	// Returns a *ValidationError with code 400 when the provider does not support data queries or query parameters are invalid,
+	// 404 when the datasource or requested object is not found, 422 when connectivity to the target fails,
+	// or 504 when the query exceeds the timeout limit.
+	GetDatasourceData(ctx context.Context, id uuid.UUID, queryParams map[string]string) (*apimodels.DatasourceDataResponse, error)
 }
 
 // ApplicationServiceInterface defines the contract for application business logic.

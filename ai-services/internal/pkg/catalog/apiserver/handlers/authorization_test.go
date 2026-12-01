@@ -117,7 +117,7 @@ func (m *mockDatasourceServiceForAuth) ListApplicationDatasources(_ context.Cont
 	return nil, nil
 }
 
-func (m *mockDatasourceServiceForAuth) ConnectDatasourcesToApplication(_ context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, _ types.ConnectPolicy) (*apimodels.ConnectDatasourcesResponse, error) {
+func (m *mockDatasourceServiceForAuth) ConnectDatasourcesToApplication(_ context.Context, applicationID uuid.UUID, userID string, datasourceIDs []uuid.UUID, _ types.ConnectPolicy, _ map[string]map[string]any) (*apimodels.ConnectDatasourcesResponse, error) {
 	m.connectCalled = true
 	m.lastAppID = applicationID
 	m.lastUserID = userID
@@ -135,6 +135,10 @@ func (m *mockDatasourceServiceForAuth) ConnectDatasourcesToApplication(_ context
 }
 
 func (m *mockDatasourceServiceForAuth) GetApplicationDatasource(_ context.Context, _, _ uuid.UUID) (*apimodels.GetApplicationDatasourceResponse, error) {
+	return nil, nil
+}
+
+func (m *mockDatasourceServiceForAuth) GetDatasourceData(_ context.Context, _ uuid.UUID, _ map[string]string) (*apimodels.DatasourceDataResponse, error) {
 	return nil, nil
 }
 

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
+	"unsafe"
 
 	mapepire "github.com/Mapepire-IBMi/mapepire-go"
 	"github.com/gorilla/websocket"
@@ -28,6 +30,16 @@ const (
 	// TODO: remove this workaround once the mapepire-go SDK fixes the misspelled technique key in its
 	// connect payload; then set Technique: "TCP" on mapepire.DaemonServer and pass plain Properties instead.
 	db2ForIProperties = "translate binary=true;ccsid=37\",\"technique\":\"TCP"
+	// db2ForITablesQuery lists table names in a specified schema on IBM i.
+	db2ForITablesQuery = `SELECT TABLE_NAME FROM QSYS2.SYSTABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME ASC`
+	// db2ForIColumnsQuery lists column names for a specific table in a schema on IBM i.
+	db2ForIColumnsQuery = `SELECT COLUMN_NAME FROM QSYS2.SYSCOLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION ASC`
+	// typeTables is the discriminator for table listing.
+	typeTables = "tables"
+	// typeColumns is the discriminator for column listing.
+	typeColumns = "columns"
+	// maxQueryRowsLimit is the maximum rows fetched per query from Mapepire.
+	maxQueryRowsLimit = 1000
 )
 
 // mapepireDialerMu synchronizes custom TLS configuration changes applied to websocket.DefaultDialer.
@@ -50,6 +62,19 @@ func NewDb2ForITester() ConnectionTester {
 //
 // Certificate verification is performed unless allow_insecure_connection is enabled.
 func (t *db2ForITester) TestConnection(ctx context.Context, params map[string]any) error {
+	job, database, err := openDb2ForIConnection(ctx, params)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = job.Close() }()
+
+	return checkDb2ForIAccess(ctx, job, database)
+}
+
+// openDb2ForIConnection sets up TLS, verifies network reachability, and establishes
+// an authenticated SQL job with the Mapepire daemon using connection parameters.
+// Returns the connected *mapepire.SQLJob, the configured database (schema) name, or an error.
+func openDb2ForIConnection(ctx context.Context, params map[string]any) (*mapepire.SQLJob, string, error) {
 	host, _ := params["host"].(string)
 	database, _ := params["database"].(string)
 	username, _ := params["username"].(string)
@@ -60,11 +85,11 @@ func (t *db2ForITester) TestConnection(ctx context.Context, params map[string]an
 
 	tlsCfg, err := db2ForITLSConfig(host, certificate, allowInsecure)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 
 	if err := checkDb2ForINetwork(ctx, host, port, tlsCfg); err != nil {
-		return err
+		return nil, "", err
 	}
 
 	job, err := connectDb2ForIJob(ctx, mapepire.DaemonServer{
@@ -76,11 +101,10 @@ func (t *db2ForITester) TestConnection(ctx context.Context, params map[string]an
 		Properties:         db2ForIProperties,
 	}, username, tlsCfg)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	defer func() { _ = job.Close() }()
 
-	return checkDb2ForIAccess(ctx, job, database)
+	return job, database, nil
 }
 
 // db2ForITLSConfig creates a *tls.Config with the given host, optional PEM certificate, and insecure setting.
@@ -213,4 +237,209 @@ func checkDb2ForIAccess(ctx context.Context, job *mapepire.SQLJob, database stri
 	}
 
 	return nil
+}
+
+// db2ForIDataProvider implements DatasourceDataProvider for IBM Db2 for i.
+type db2ForIDataProvider struct{}
+
+// NewDb2ForIDataProvider returns a new DatasourceDataProvider for IBM Db2 for i.
+func NewDb2ForIDataProvider() DatasourceDataProvider {
+	return &db2ForIDataProvider{}
+}
+
+// ValidateDataRequest performs provider-level validation for query parameters.
+func (p *db2ForIDataProvider) ValidateDataRequest(_ context.Context, queryParams map[string]string) error {
+	typeParam := strings.TrimSpace(queryParams["type"])
+	if typeParam == "" {
+		return &ValidationError{
+			Code:    http.StatusBadRequest,
+			Message: "Query parameter 'type' is required",
+		}
+	}
+
+	if typeParam != typeTables && typeParam != typeColumns {
+		return &ValidationError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("Invalid type %q: supported types for 'db2_for_i' are [tables, columns]", typeParam),
+		}
+	}
+
+	if typeParam == typeColumns {
+		tableParam := strings.TrimSpace(queryParams["table"])
+		if tableParam == "" {
+			return &ValidationError{
+				Code:    http.StatusBadRequest,
+				Message: "Parameter 'table' is required when type is 'columns'",
+			}
+		}
+	}
+
+	return nil
+}
+
+// FetchData executes the data query against Db2 for i using Mapepire.
+func (p *db2ForIDataProvider) FetchData(ctx context.Context, params map[string]any, queryParams map[string]string) (*DataResult, error) {
+	if ctx.Err() != nil {
+		return nil, &ValidationError{
+			Code:    http.StatusGatewayTimeout,
+			Message: "Datasource query timed out after 10s",
+		}
+	}
+
+	job, database, err := openDb2ForIConnection(ctx, params)
+	if err != nil {
+		return nil, &ValidationError{
+			Code:    http.StatusUnprocessableEntity,
+			Message: fmt.Sprintf("Failed to connect to IBM Db2 for i: %v", err),
+		}
+	}
+	defer func() { _ = job.Close() }()
+
+	schema := strings.ToUpper(strings.TrimSpace(database))
+
+	dataType := strings.TrimSpace(queryParams["type"])
+	switch dataType {
+	case typeTables:
+		return fetchDb2ForITables(ctx, job, schema)
+	case typeColumns:
+		return fetchDb2ForIColumns(ctx, job, schema, queryParams["table"])
+	default:
+		return nil, &ValidationError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("Invalid type %q: supported types for 'db2_for_i' are [tables, columns]", dataType),
+		}
+	}
+}
+
+// getColumnDataValue extracts the underlying decoded value from mapepire.ColumnData.
+// ColumnData embeds `any` as an unexported field; accessing it via unsafe.Pointer
+// retrieves the decoded JSON value directly without a wasteful and broken json roundtrip.
+func getColumnDataValue(col mapepire.ColumnData) any {
+	return *(*any)(unsafe.Pointer(&col))
+}
+
+// convertMapepireRows converts mapepire.ColumnData row maps into standard map[string]any rows.
+func convertMapepireRows(rawRows []map[string]mapepire.ColumnData) []map[string]any {
+	rows := make([]map[string]any, 0, len(rawRows))
+	for _, row := range rawRows {
+		converted := make(map[string]any, len(row))
+		for k, v := range row {
+			converted[k] = getColumnDataValue(v)
+		}
+		rows = append(rows, converted)
+	}
+
+	return rows
+}
+
+// executeDb2ForIQuery runs a query on the Mapepire SQL job and returns row maps or a ValidationError.
+func executeDb2ForIQuery(ctx context.Context, job *mapepire.SQLJob, query string, params [][]any) ([]map[string]any, error) {
+	res, err := runWithTimeout(ctx, connectionTestTimeout, func() (*mapepire.ServerResponse, error) {
+		q, err := job.QueryWithOptions(query, mapepire.QueryOptions{
+			Rows:       maxQueryRowsLimit,
+			Parameters: params,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return q.Execute()
+	}, nil)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "timed out") {
+			return nil, &ValidationError{
+				Code:    http.StatusGatewayTimeout,
+				Message: "Datasource query timed out after 10s",
+			}
+		}
+
+		return nil, &ValidationError{
+			Code:    http.StatusUnprocessableEntity,
+			Message: fmt.Sprintf("Database query failed: %v", err),
+		}
+	}
+	if res == nil || !res.Success {
+		return nil, &ValidationError{
+			Code:    http.StatusUnprocessableEntity,
+			Message: "Database query reported failure",
+		}
+	}
+
+	return convertMapepireRows(res.Data), nil
+}
+
+// fetchDb2ForITables executes table listing query on IBM i Db2.
+func fetchDb2ForITables(ctx context.Context, job *mapepire.SQLJob, schema string) (*DataResult, error) {
+	rows, err := executeDb2ForIQuery(ctx, job, db2ForITablesQuery, [][]any{{schema}})
+	if err != nil {
+		return nil, err
+	}
+
+	tables := make([]string, 0, len(rows))
+	for _, row := range rows {
+		name := extractString(row, "TABLE_NAME")
+		if name != "" {
+			tables = append(tables, name)
+		}
+	}
+
+	return &DataResult{
+		Metadata: map[string]any{
+			"schema": schema,
+			"total":  len(tables),
+		},
+		Data: tables,
+	}, nil
+}
+
+// fetchDb2ForIColumns executes column listing query on IBM i Db2.
+func fetchDb2ForIColumns(ctx context.Context, job *mapepire.SQLJob, schema, table string) (*DataResult, error) {
+	upperTable := strings.ToUpper(strings.TrimSpace(table))
+
+	rows, err := executeDb2ForIQuery(ctx, job, db2ForIColumnsQuery, [][]any{{schema, upperTable}})
+	if err != nil {
+		return nil, err
+	}
+
+	columns := make([]string, 0, len(rows))
+	for _, row := range rows {
+		name := extractString(row, "COLUMN_NAME")
+		if name != "" {
+			columns = append(columns, name)
+		}
+	}
+
+	if len(columns) == 0 {
+		return nil, &ValidationError{
+			Code:    http.StatusNotFound,
+			Message: fmt.Sprintf("Table %q not found in schema %q", table, schema),
+		}
+	}
+
+	return &DataResult{
+		Metadata: map[string]any{
+			"table":  upperTable,
+			"schema": schema,
+			"total":  len(columns),
+		},
+		Data: columns,
+	}, nil
+}
+
+// extractString extracts a string value from a row map using case-insensitive key lookup.
+func extractString(row map[string]any, keys ...string) string {
+	for _, key := range keys {
+		for k, v := range row {
+			if strings.EqualFold(k, key) {
+				if str, ok := v.(string); ok {
+					return strings.TrimSpace(str)
+				}
+				if v != nil {
+					return strings.TrimSpace(fmt.Sprintf("%v", v))
+				}
+			}
+		}
+	}
+
+	return ""
 }
